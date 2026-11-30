@@ -8,8 +8,8 @@
 #   ./run_clusters.sh 21 40       # clusters ac-test-man-21 through ac-test-man-40
 #
 # Resumable: re-run the same command if interrupted.
-# Each range gets its own WORK dir (gen-work-<start>-<end>/) so multiple
-# ranges can run in parallel on different machines.
+# Each range defaults to its own WORK dir (gen-work-<start>-<end>/).
+# Set WORK to use a different checkpoint directory.
 set -euo pipefail
 
 START="${1:-}"
@@ -41,7 +41,7 @@ done
 # default to gen-work-<start>-<end> so ranges stay isolated.
 WORK_DIR="${WORK:-./gen-work-${START}-${END}}"
 
-export PATH="/usr/local/aws-cli:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/usr/local/aws-cli:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 echo "Generating clusters $START to $END: $CLUSTERS"
 echo "WORK dir: $WORK_DIR"
