@@ -25,6 +25,21 @@ spec:
         kubernetes.io/arch: amd64
         kubernetes.io/hostname: d28-h05-000-r750
         node-role.kubernetes.io/worker: ""
+      initContainers:
+      - name: stage
+        image: public.ecr.aws/aws-cli/aws-cli:2.38.1
+        command: [/bin/bash, -ec]
+        args:
+        - |
+          mkdir -p /work/runner
+          until test -x /work/runner/thanosbench; do sleep 2; done
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        volumeMounts:
+        - name: work
+          mountPath: /work
       containers:
       - name: generate
         image: public.ecr.aws/aws-cli/aws-cli:2.38.1

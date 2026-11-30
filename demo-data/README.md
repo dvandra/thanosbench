@@ -5,7 +5,8 @@ Scripts for generating, publishing, and validating synthetic ACM right-sizing me
 as object store. Blocks are generated one cluster-week at a time and uploaded to an
 immutable master S3 prefix while the next one generates (a few GB of local disk).
 When a hub needs the dataset, the completed master is copied into a private, hub-owned
-prefix. Nothing goes through a PVC or in-cluster MinIO.
+prefix. [OpenShift generation](openshift/README.md) uses a PVC for the
+generator and upload checkpoint state. The hub reads blocks from S3.
 
 See `180DAY_DEMO_DATA_PIPELINE.md` for full architecture, timing expectations, and
 multi-perspective review findings. See `SHARED_S3_PLAN.md` for the multi-team S3
@@ -26,11 +27,9 @@ distribution design.
 
 ## Required environment variable
 
-Every script in this folder enforces a **cluster safety guard** — it reads the current
-`oc whoami --show-server` URL and aborts if it does not contain `EXPECTED_SERVER_SUBSTR`.
-This prevents accidentally running demo-data operations against the wrong cluster.
-
-**You must set this before running any script:**
+Set `EXPECTED_SERVER_SUBSTR` before running hub configuration or validation
+scripts. They check it against `oc whoami --show-server`. Master generation
+and the S3 copy helper use the bucket and prefix settings.
 
 ```bash
 export EXPECTED_SERVER_SUBSTR="<substring of your hub's API server URL>"
@@ -42,7 +41,7 @@ export EXPECTED_SERVER_SUBSTR="<substring of your hub's API server URL>"
 export EXPECTED_SERVER_SUBSTR="obsint-sno-4xlarge-5-myhub"
 ```
 
-If unset, every script aborts immediately with:
+If unset, hub scripts report:
 ```
 ABORT: EXPECTED_SERVER_SUBSTR is empty
 ```
@@ -53,8 +52,8 @@ ABORT: EXPECTED_SERVER_SUBSTR is empty
 
 | Script | Role | Key env vars |
 |---|---|---|
-| `generate_and_publish.sh` | Generate one cluster-week at a time and upload to the immutable master while the next generates; resumable; writes `manifest.json` last. Leave `HUB_PREFIX` unset for master production. | `CLUSTERS`, `WEEKS`, `NUM_*`, `BUCKET`, `SHARED_PREFIX`, `PER_CLUSTER_PREFIX`, `AWS_PROFILE_NAME`, `MAX_INFLIGHT`, `UPLOAD_BLOCK_PARALLEL`, `UPLOAD_RETRY_*`, `WORK`, `DRY_RUN` |
-| `copy_master_to_hub.sh` | Copy a completed master to an empty hub-owned S3 prefix, block data first and all `meta.json` files last; exact-ULID verification and safe resume | `BUCKET`, `MASTER_PREFIX`, `DEST_BUCKET`, `HUB_PREFIX`, `AWS_PROFILE_NAME`, `RESUME` |
+| `generate_and_publish.sh` | Generate and upload cluster-weeks, keep resume checkpoints, and write `manifest.json` last. Leave `HUB_PREFIX` unset for master production. | `CLUSTERS`, `WEEKS`, `NUM_*`, `BUCKET`, `SHARED_PREFIX`, `PER_CLUSTER_PREFIX`, `AWS_PROFILE_NAME`, `GEN_PARALLEL`, `MAX_INFLIGHT`, `UPLOAD_RETRY_*`, `WORK`, `DRY_RUN` |
+| `copy_master_to_hub.sh` | Copy a completed master or selected cluster folders, publishing data before metadata and verifying the destination | `BUCKET`, `MASTER_PREFIX`, `DEST_BUCKET`, `HUB_PREFIX`, `CLUSTERS`, `AWS_PROFILE_NAME`, `DRY_RUN`, `RESUME`, `MANIFEST_OUT` |
 | `configure_hub_s3.sh` | Point the hub's `thanos-object-storage` Secret at `s3://BUCKET/PREFIX` and restart the Thanos pods; `rollback` restores the backup | `EXPECTED_SERVER_SUBSTR`, `BUCKET`, `PREFIX`, `REGION`, `AWS_PROFILE_NAME` |
 | `preflight_180day.sh` | READ-ONLY go/no-go checks (retention, compactor; capacity only for MinIO) | `MIN_RETENTION_DAYS` (182) |
 | `validate_compaction_180day.sh` | Assert compaction/downsampling in the hub's object store (S3 or MinIO, read from the Secret) | `REQUIRE_SETTLED`, `GAP_THRESH_H`, `MANIFEST` |
@@ -74,7 +73,7 @@ export EXPECTED_SERVER_SUBSTR="<your-cluster-substring>"
 export AWS_PROFILE_NAME=oia-rs
 
 # 1. PREFLIGHT — read-only; must print "GO" (retention >= 182d, compactor healthy)
-!  bash preflight_180day.sh
+bash preflight_180day.sh
 
 # 2. GENERATE + PUBLISH THE MASTER — one cluster-week at a time (~60-90 s, ~1.09 GB),
 #    uploaded to the master prefix while the next one generates; ~3 GB of local disk,
@@ -84,9 +83,9 @@ export AWS_PROFILE_NAME=oia-rs
 #    cluster sends (see RIGHT_SIZING.md). 20 clusters = category 1; 100 / 300 = 2 / 3.
 #    Use a new SHARED_PREFIX (and WORK dir) per dataset; the prefix must be empty. Write
 #    the date into SHARED_PREFIX by hand: a resume must re-run the exact same command.
-GEN_ENV=(CLUSTERS="$(seq -f 'ac-test-man-%g' 1 20 | tr '\n' ' ')"
+GEN_ENV=(CLUSTERS="$(printf 'ac-test-man-%s ' {1..20})"
          NUM_NAMESPACES=100 NUM_WORKLOADS=10 NUM_PODS=3 NUM_POD_METRICS=20 NUM_CLUSTER_METRICS=154
-         BUCKET=oia-rs)
+         BUCKET=oia-rs PER_CLUSTER_PREFIX=1)
 
 #    Plan only:
 env "${GEN_ENV[@]}" WEEKS=26 SHARED_PREFIX=rs-perf-shared/20c-180d-2026-09-29 DRY_RUN=1 bash generate_and_publish.sh
@@ -100,28 +99,24 @@ env "${GEN_ENV[@]}" WEEKS=26 SHARED_PREFIX=rs-perf-shared/20c-180d-2026-09-29 WO
 #    Never point a hub at rs-perf-shared/...: its compactor mutates its object store.
 MASTER=rs-perf-shared/20c-180d-2026-09-29
 HUB_COPY=jdj64-thanos-20c-180d-2026-09-29
-BUCKET=oia-rs MASTER_PREFIX="$MASTER" HUB_PREFIX="$HUB_COPY" \
+BUCKET=oia-rs MASTER_PREFIX="$MASTER" HUB_PREFIX="$HUB_COPY" MANIFEST_OUT=./hub.manifest.json \
   bash copy_master_to_hub.sh
 # If interrupted, re-run the exact command with RESUME=1.
 
 # 4. POINT THE HUB AT ITS PRIVATE COPY. This backs up the current Secret, writes the S3
 #    config, and restarts Thanos. Receive and Rule also write only to this private prefix.
-!  BUCKET=oia-rs PREFIX="$HUB_COPY" bash configure_hub_s3.sh
+BUCKET=oia-rs PREFIX="$HUB_COPY" bash configure_hub_s3.sh
 
 # 5. VALIDATE COMPACTION — reads the object store named in the hub's Secret; run it after
 #    the copy has finished and poll until
 #    all tiers settle (the compactor starts ~30 min after upload; hours for 180 days)
-!  bash validate_compaction_180day.sh             # repeat to watch progress
-!  REQUIRE_SETTLED=1 bash validate_compaction_180day.sh   # final assertion
+export MANIFEST=./hub.manifest.json
+bash validate_compaction_180day.sh                     # repeat to watch progress
+REQUIRE_SETTLED=1 bash validate_compaction_180day.sh    # final assertion
 
 # 6. VALIDATE LOAD — query-side checks (full range) through the query-frontend
-   DAYS=14 bash validate_load.sh     # trial window
-   bash validate_load.sh             # full 182-day window
-
-# Teardown — remove the dataset from the hub prefix (the shared copy stays). This deletes
-#    EVERYTHING under the hub prefix, including the blocks Receive and Rule uploaded since
-#    the hub was pointed at it: fine for a private test hub, not for one with real tenants.
-   aws s3 rm --recursive s3://oia-rs/jdj64-thanos/ --profile oia-rs
+DAYS=14 bash validate_load.sh     # trial window
+bash validate_load.sh            # full 182-day window
 ```
 
 Other teams load the same dataset by copying `s3://oia-rs/<SHARED_PREFIX>/` blocks
@@ -134,8 +129,35 @@ against it with different parameters, run compaction against it, or delete indiv
 blocks. A hub copy is disposable; delete and recreate the entire hub-owned prefix when
 starting a clean test.
 
-Commands prefixed with `!` mutate the cluster and should be run by the operator
-(type `! <command>` in the Claude Code prompt to run them in-session).
+### Copy selected clusters to a hub
+
+With `PER_CLUSTER_PREFIX=1`, the master stores blocks at
+`<dataset>/<cluster>/<block-ULID>/`. Each of the RDU2 160k-series batches
+contains 26 weeks with nine blocks per week for each cluster. Use
+`BASE_EPOCH_OVERRIDE=1792800000` to reproduce the pinned anchor. For the
+laptop runner, set `WORK` to choose its checkpoint directory.
+
+Run the following from the repository root. The dry run reads the manifest
+and validates the master inventory and the two selected folders. The actual
+copy below selects 20 folders. Use `{1..50}` for 50, or pass a space-separated
+list of cluster names from this dataset.
+
+```bash
+export AWS_PROFILE_NAME=oia-rs BUCKET=oia-rs
+export MASTER_PREFIX=thanosbench/rzalavad-rdu2-tests-160k/full-1-100-clusters
+export HUB_PREFIX=your-hub/rs-160k-20-clusters
+
+CLUSTERS="ac-test-man-1 ac-test-man-2" DRY_RUN=1 bash demo-data/copy_master_to_hub.sh
+CLUSTERS="$(printf 'ac-test-man-%s ' {1..20})" MANIFEST_OUT=./hub.manifest.json \
+  bash demo-data/copy_master_to_hub.sh
+```
+
+The helper reads one master dataset at a time. Leave `CLUSTERS` unset to
+copy the full dataset, including for legacy flat masters. The destination
+stores `<hub-prefix>/<block-ULID>/`, so the hub can discover every block.
+For an interrupted transfer, use `RESUME=1` with the same source, destination,
+and selection. Pass `MANIFEST=./hub.manifest.json` to the hub validators
+to check the selected clusters.
 
 ### Categories 2 and 3 (100 / 300 clusters)
 

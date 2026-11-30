@@ -86,6 +86,7 @@ done
 [[ "$WEEKS" -ge 1 && "$GEN_PARALLEL" -ge 1 && "$MAX_INFLIGHT" -ge 1 ]] || { echo "ABORT: WEEKS, GEN_PARALLEL and MAX_INFLIGHT must be >= 1." >&2; exit 1; }
 [[ "$UPLOAD_BLOCK_PARALLEL" -ge 1 ]] || { echo "ABORT: UPLOAD_BLOCK_PARALLEL must be >= 1." >&2; exit 1; }
 [[ "$GEN_DIRECT" == 0 || "$GEN_DIRECT" == 1 ]] || { echo "ABORT: GEN_DIRECT must be 0 or 1." >&2; exit 1; }
+[[ "$PER_CLUSTER_PREFIX" == 0 || "$PER_CLUSTER_PREFIX" == 1 ]] || { echo "ABORT: PER_CLUSTER_PREFIX must be 0 or 1." >&2; exit 1; }
 if [[ "$SKIP_UPLOAD" != "1" ]]; then
   for p in BUCKET SHARED_PREFIX; do
     [[ -n "${!p}" ]] || { echo "ABORT: $p is required (or set SKIP_UPLOAD=1 for local-only)." >&2; exit 1; }
@@ -99,6 +100,7 @@ else
   BUCKET="${BUCKET:-local}"
   SHARED_PREFIX="${SHARED_PREFIX:-local-only}"
   HUB_PREFIX=""
+  MAX_FAILED_UPLOADS=0
 fi
 [[ -n "${CLUSTERS// /}" ]] || { echo "ABORT: CLUSTERS is empty." >&2; exit 1; }
 # shellcheck disable=SC2086  # split the space-separated cluster list on purpose
@@ -205,6 +207,8 @@ if [[ ! -f "$WORK/state/base_epoch" || ( ! -f "$WORK/state/params" && ! -f "$WOR
 fi
 
 # manifest (same schema as generate_180day.sh, plus the S3 locations); uploaded last
+manifest_per_cluster="$PER_CLUSTER_PREFIX"
+[[ "$SKIP_UPLOAD" == "1" ]] && manifest_per_cluster=1
 python3 - "$WORK/manifest.json" <<PY
 import json,sys
 json.dump({
@@ -218,6 +222,7 @@ json.dump({
   "profile": "$PROFILE",
   "min_data_epoch": $BASE_EPOCH - $WEEKS*7*86400, "max_data_epoch": $BASE_EPOCH,
   "s3_bucket": "$BUCKET", "s3_prefix": "$SHARED_PREFIX", "hub_prefix": "$HUB_PREFIX",
+  "per_cluster_prefix": $manifest_per_cluster,
   "expected_server_substr": "${EXPECTED_SERVER_SUBSTR:-}",
 }, open(sys.argv[1],"w"), indent=2)
 PY
