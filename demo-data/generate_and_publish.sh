@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate right-sizing blocks one cluster-week at a time and publish each to S3
+# Generate right-sizing blocks by cluster-week and publish each to S3
 # while the next one generates, so the whole run needs only a few GB of local
 # disk and takes about half the wall time of generate-then-upload.
 #
@@ -13,8 +13,8 @@
 # with index/chunks first and meta.json last (so a reader never sees a partial
 # block), verify all meta.json objects exist, optionally copy the blocks
 # server-side into HUB_PREFIX, write WORK/state/<cluster>.w<week>.done, and
-# delete the local copy. Generation pauses while MAX_INFLIGHT cluster-weeks are
-# still uploading. manifest.json is written to SHARED_PREFIX last, as the
+# delete the local copy. GEN_PARALLEL enables multiple generators, with a
+# separate MAX_INFLIGHT upload limit. manifest.json is written to SHARED_PREFIX last, as the
 # completion marker the validators read.
 #
 # Resumable: re-running skips finished cluster-weeks. BASE_EPOCH is pinned in
@@ -39,12 +39,17 @@ NUM_CLUSTER_METRICS="${NUM_CLUSTER_METRICS:-154}"
 NUM_NODES="${NUM_NODES:-0}"
 NUM_NODE_METRICS="${NUM_NODE_METRICS:-0}"
 WORKERS="${WORKERS:-8}"
-MAX_INFLIGHT="${MAX_INFLIGHT:-3}"                    # cluster-weeks on local disk at once (~1 GB each)
+GEN_PARALLEL="${GEN_PARALLEL:-1}"                    # concurrent cluster-week generators
+GEN_DIRECT="${GEN_DIRECT:-0}"                        # plan and generate in one process
+MAX_INFLIGHT="${MAX_INFLIGHT:-3}"                    # concurrent cluster-week uploads
 UPLOAD_BLOCK_PARALLEL="${UPLOAD_BLOCK_PARALLEL:-3}"  # blocks of one cluster-week uploaded at once; a single
                                                      # stream to S3 tops out near 3.6 MB/s regardless of its
                                                      # own concurrency, so throughput comes from more streams
 UPLOAD_RETRY_ROUNDS="${UPLOAD_RETRY_ROUNDS:-3}"      # extra end-of-run attempts for failed cluster-week uploads
 UPLOAD_RETRY_DELAY_SECONDS="${UPLOAD_RETRY_DELAY_SECONDS:-30}" # backoff before retry rounds 2+ (30s, 60s, ...)
+MAX_FAILED_UPLOADS="${MAX_FAILED_UPLOADS:-0}"        # pause generation and retry at this many failed weeks; 0 disables
+AWS_SESSION_EXPIRY_FILE="${AWS_SESSION_EXPIRY_FILE:-}" # optional mounted Unix expiration timestamp
+AWS_MIN_SESSION_SECONDS="${AWS_MIN_SESSION_SECONDS:-0}"
 WORK="${WORK:-./gen-work}"
 TB="${TB:-$(cd "$(dirname "$0")/.." && pwd)/thanosbench}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -75,11 +80,13 @@ GEN_SECONDS_PER_CLUSTER_WEEK="${GEN_SECONDS_PER_CLUSTER_WEEK:-90}"   # measured 
 DS_5M_RATIO="${DS_5M_RATIO:-3.8}"; DS_1H_RATIO="${DS_1H_RATIO:-1.1}"
 
 # ---- validation --------------------------------------------------------------
-for v in WEEKS NUM_NAMESPACES NUM_WORKLOADS NUM_PODS NUM_EXTRA_METRICS NUM_POD_METRICS NUM_CLUSTER_METRICS NUM_NODES NUM_NODE_METRICS MAX_INFLIGHT UPLOAD_BLOCK_PARALLEL WORKERS UPLOAD_RETRY_ROUNDS UPLOAD_RETRY_DELAY_SECONDS; do
+for v in WEEKS NUM_NAMESPACES NUM_WORKLOADS NUM_PODS NUM_EXTRA_METRICS NUM_POD_METRICS NUM_CLUSTER_METRICS NUM_NODES NUM_NODE_METRICS GEN_PARALLEL MAX_INFLIGHT UPLOAD_BLOCK_PARALLEL WORKERS UPLOAD_RETRY_ROUNDS UPLOAD_RETRY_DELAY_SECONDS MAX_FAILED_UPLOADS AWS_MIN_SESSION_SECONDS; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "ABORT: ${v}='${!v}' must be a non-negative integer." >&2; exit 1; }
 done
-[[ "$WEEKS" -ge 1 && "$MAX_INFLIGHT" -ge 1 ]] || { echo "ABORT: WEEKS and MAX_INFLIGHT must be >= 1." >&2; exit 1; }
+[[ "$WEEKS" -ge 1 && "$GEN_PARALLEL" -ge 1 && "$MAX_INFLIGHT" -ge 1 ]] || { echo "ABORT: WEEKS, GEN_PARALLEL and MAX_INFLIGHT must be >= 1." >&2; exit 1; }
 [[ "$UPLOAD_BLOCK_PARALLEL" -ge 1 ]] || { echo "ABORT: UPLOAD_BLOCK_PARALLEL must be >= 1." >&2; exit 1; }
+[[ "$GEN_DIRECT" == 0 || "$GEN_DIRECT" == 1 ]] || { echo "ABORT: GEN_DIRECT must be 0 or 1." >&2; exit 1; }
+[[ "$PER_CLUSTER_PREFIX" == 0 || "$PER_CLUSTER_PREFIX" == 1 ]] || { echo "ABORT: PER_CLUSTER_PREFIX must be 0 or 1." >&2; exit 1; }
 if [[ "$SKIP_UPLOAD" != "1" ]]; then
   for p in BUCKET SHARED_PREFIX; do
     [[ -n "${!p}" ]] || { echo "ABORT: $p is required (or set SKIP_UPLOAD=1 for local-only)." >&2; exit 1; }
@@ -93,6 +100,7 @@ else
   BUCKET="${BUCKET:-local}"
   SHARED_PREFIX="${SHARED_PREFIX:-local-only}"
   HUB_PREFIX=""
+  MAX_FAILED_UPLOADS=0
 fi
 [[ -n "${CLUSTERS// /}" ]] || { echo "ABORT: CLUSTERS is empty." >&2; exit 1; }
 # shellcheck disable=SC2086  # split the space-separated cluster list on purpose
@@ -118,17 +126,24 @@ BLOCKS=$(( TOTAL_CW * BLOCKS_PER_WEEK ))
 CW_BYTES=$(python3 -c "print(int(($RS_SPB*96*$BYTES_PER_SAMPLE+$FILLER_SPB*288*$FILLER_BYTES_PER_SAMPLE)*7))")
 PROJ_GB=$(python3 -c "print('%.1f'%($CW_BYTES*$TOTAL_CW/1e9))")
 HUB_GB=$(python3 -c "print('%.1f'%($CW_BYTES*$TOTAL_CW*(1+$DS_5M_RATIO+$DS_1H_RATIO)/1e9))")
-LOCAL_GB=$(python3 -c "print('%.1f'%($CW_BYTES*($MAX_INFLIGHT+1)/1e9))")
-GEN_H=$(python3 -c "print('%.1f'%($TOTAL_CW*$GEN_SECONDS_PER_CLUSTER_WEEK/3600))")
+LOCAL_GB=$(python3 -c "print('%.1f'%($CW_BYTES*min($TOTAL_CW,$MAX_INFLIGHT+$GEN_PARALLEL)/1e9))")
+GEN_BATCHES=$(( (TOTAL_CW + GEN_PARALLEL - 1) / GEN_PARALLEL ))
+GEN_H=$(python3 -c "print('%.2f'%($GEN_BATCHES*$GEN_SECONDS_PER_CLUSTER_WEEK/3600))")
 
 NODE_PARAMS=""
 if [[ "$NUM_NODES" != "0" || "$NUM_NODE_METRICS" != "0" ]]; then
   NODE_PARAMS=" nodes=$NUM_NODES node_metrics=$NUM_NODE_METRICS"
 fi
 PARAMS="profile=$PROFILE blocks_per_week=$BLOCKS_PER_WEEK clusters=[$CLUSTERS] N=$NUM_NAMESPACES W=$NUM_WORKLOADS P=$NUM_PODS extra=$NUM_EXTRA_METRICS pod=$NUM_POD_METRICS cluster=$NUM_CLUSTER_METRICS${NODE_PARAMS} rs_interval=${RS_SCRAPE_INTERVAL:-15m} bucket=$BUCKET shared=$SHARED_PREFIX hub=$HUB_PREFIX per_cluster=$PER_CLUSTER_PREFIX skip_upload=$SKIP_UPLOAD"
-if [[ -f "$WORK/state/params" && "$(cat "$WORK/state/params")" != "$PARAMS" ]]; then
-  echo "ABORT: $WORK was started with different parameters:" >&2; echo "  was: $(cat "$WORK/state/params")" >&2; echo "  now: $PARAMS" >&2
-  echo "  Only WEEKS may change between runs; use a new WORK dir (and SHARED_PREFIX) for a different dataset." >&2; exit 1
+if [[ -f "$WORK/state/params" ]]; then
+  saved_params="$(cat "$WORK/state/params")"
+  if [[ "$saved_params" != "$PARAMS" && ( "$SKIP_UPLOAD" != "0" || "$saved_params" != "${PARAMS% skip_upload=0}" ) ]]; then
+    echo "ABORT: $WORK was started with different parameters:" >&2
+    echo "  was: $saved_params" >&2
+    echo "  now: $PARAMS" >&2
+    echo "  Only WEEKS may change between runs; use a new WORK dir (and SHARED_PREFIX) for a different dataset." >&2
+    exit 1
+  fi
 fi
 if [[ -f "$WORK/state/base_epoch" ]]; then
   BASE_EPOCH="$(cat "$WORK/state/base_epoch")"
@@ -145,7 +160,7 @@ echo "  window:       $(iso $(( BASE_EPOCH - WEEKS*7*86400 ))) .. $(iso "$BASE_E
 if [[ "$SKIP_UPLOAD" == "1" ]]; then
   echo "  destination:  LOCAL only -> $LOCAL_ROOT/<cluster>/ (SKIP_UPLOAD=1; no S3)"
   echo "  projected:    ~$PROJ_GB GB local; peak working set ~$LOCAL_GB GB (MAX_INFLIGHT=$MAX_INFLIGHT)"
-  echo "  time:         ~$GEN_H h of generation at ${GEN_SECONDS_PER_CLUSTER_WEEK}s per cluster-week"
+  echo "  time:         ~$GEN_H h of generation at ${GEN_SECONDS_PER_CLUSTER_WEEK}s per cluster-week with $GEN_PARALLEL generator(s)"
 else
   if [[ "$PER_CLUSTER_PREFIX" == "1" ]]; then
     echo "  destination:  s3://$BUCKET/$SHARED_PREFIX/<cluster>/${HUB_PREFIX:+  + server-side copy -> s3://$BUCKET/$HUB_PREFIX/}"
@@ -153,9 +168,12 @@ else
     echo "  destination:  s3://$BUCKET/$SHARED_PREFIX/${HUB_PREFIX:+  + server-side copy -> s3://$BUCKET/$HUB_PREFIX/}"
   fi
   echo "  projected:    ~$PROJ_GB GB to upload; ~$HUB_GB GB on the hub after downsampling; peak local disk ~$LOCAL_GB GB (MAX_INFLIGHT=$MAX_INFLIGHT)"
-  echo "  time:         ~$GEN_H h of generation at ${GEN_SECONDS_PER_CLUSTER_WEEK}s per cluster-week; uploads overlap with generation"
+  echo "  time:         ~$GEN_H h of generation at ${GEN_SECONDS_PER_CLUSTER_WEEK}s per cluster-week with $GEN_PARALLEL generator(s); uploads overlap with generation"
   echo "  uploads:      $MAX_INFLIGHT cluster-week(s) in flight x $UPLOAD_BLOCK_PARALLEL parallel block(s) = up to $(( MAX_INFLIGHT * UPLOAD_BLOCK_PARALLEL )) concurrent S3 streams"
-  echo "  retries:      $UPLOAD_RETRY_ROUNDS end-of-run upload round(s); retry backoff starts at ${UPLOAD_RETRY_DELAY_SECONDS}s"
+  echo "  retries:      $UPLOAD_RETRY_ROUNDS upload retry round(s); retry backoff starts at ${UPLOAD_RETRY_DELAY_SECONDS}s"
+  if (( MAX_FAILED_UPLOADS > 0 )); then
+    echo "  pause:        retry before generating more after $MAX_FAILED_UPLOADS failed cluster-week(s)"
+  fi
 fi
 python3 -c "import sys; sys.exit(0 if $SPB > 5000000 else 1)" && { echo "ABORT: $SPB series/block > maxSeriesPerBlock=5,000,000." >&2; exit 1; }
 [[ "$DRY_RUN" == "1" ]] && { echo "== DRY_RUN: nothing generated or uploaded. =="; exit 0; }
@@ -164,21 +182,33 @@ mkdir -p "$WORK/state" "$WORK/tmp" "$WORK/log"
 
 # ---- S3 access ---------------------------------------------------------------
 if [[ "$SKIP_UPLOAD" != "1" ]]; then
+  if [[ -n "$AWS_SESSION_EXPIRY_FILE" || "$AWS_MIN_SESSION_SECONDS" -gt 0 ]]; then
+    [[ -r "$AWS_SESSION_EXPIRY_FILE" ]] || { echo "ABORT: AWS session expiration file is missing: $AWS_SESSION_EXPIRY_FILE" >&2; exit 1; }
+    expiry="$(cat "$AWS_SESSION_EXPIRY_FILE")"
+    [[ "$expiry" =~ ^[1-9][0-9]{9}$ ]] || { echo "ABORT: AWS session expiration must be a Unix timestamp." >&2; exit 1; }
+    remaining=$(( expiry - $(date +%s) ))
+    (( remaining > 0 && remaining >= AWS_MIN_SESSION_SECONDS )) || {
+      echo "ABORT: AWS session has ${remaining}s left, requires at least ${AWS_MIN_SESSION_SECONDS}s. Refresh the credentials before starting." >&2
+      exit 1
+    }
+    log "AWS session valid until $(iso "$expiry") (${remaining}s remaining)"
+  fi
   aws_ sts get-caller-identity >/dev/null || { echo "ABORT: AWS credentials not usable (profile '$AWS_PROFILE_NAME')." >&2; exit 1; }
-  aws_ s3api head-bucket --bucket "$BUCKET" >/dev/null || { echo "ABORT: cannot access bucket $BUCKET." >&2; exit 1; }
-  if [[ ! -f "$WORK/state/base_epoch" ]]; then
+  first_key="$(aws_ s3api list-objects-v2 --bucket "$BUCKET" --prefix "$SHARED_PREFIX/" --no-paginate --max-keys 1 --query 'Contents[0].Key' --output text)" \
+    || { echo "ABORT: cannot list s3://$BUCKET/$SHARED_PREFIX/ (permissions?)." >&2; exit 1; }
+fi
+if [[ ! -f "$WORK/state/base_epoch" || ( ! -f "$WORK/state/params" && ! -f "$WORK/manifest.json" ) ]]; then
+  if [[ "$SKIP_UPLOAD" != "1" ]]; then
     # a fresh run must not land on top of an existing dataset
-    first_key="$(aws_ s3api list-objects-v2 --bucket "$BUCKET" --prefix "$SHARED_PREFIX/" --max-keys 1 --query 'Contents[0].Key' --output text)" \
-      || { echo "ABORT: cannot list s3://$BUCKET/$SHARED_PREFIX/ (permissions?)." >&2; exit 1; }
     [[ "$first_key" == "None" ]] || { echo "ABORT: s3://$BUCKET/$SHARED_PREFIX/ is not empty ($first_key) and $WORK has no state for it. Use a new SHARED_PREFIX or the WORK dir of the run that created it." >&2; exit 1; }
   fi
-fi
-if [[ ! -f "$WORK/state/base_epoch" ]]; then
   echo "$BASE_EPOCH" > "$WORK/state/base_epoch"
   echo "$PARAMS" > "$WORK/state/params"
 fi
 
 # manifest (same schema as generate_180day.sh, plus the S3 locations); uploaded last
+manifest_per_cluster="$PER_CLUSTER_PREFIX"
+[[ "$SKIP_UPLOAD" == "1" ]] && manifest_per_cluster=1
 python3 - "$WORK/manifest.json" <<PY
 import json,sys
 json.dump({
@@ -192,6 +222,7 @@ json.dump({
   "profile": "$PROFILE",
   "min_data_epoch": $BASE_EPOCH - $WEEKS*7*86400, "max_data_epoch": $BASE_EPOCH,
   "s3_bucket": "$BUCKET", "s3_prefix": "$SHARED_PREFIX", "hub_prefix": "$HUB_PREFIX",
+  "per_cluster_prefix": $manifest_per_cluster,
   "expected_server_substr": "${EXPECTED_SERVER_SUBSTR:-}",
 }, open(sys.argv[1],"w"), indent=2)
 PY
@@ -209,19 +240,26 @@ shared_prefix_for() { # $1=cluster
 }
 
 generate_cw() { # $1=cluster $2=week $3=dir
-  local cluster="$1" w="$2" dir="$3" maxt gauges
+  local cluster="$1" w="$2" dir="$3" maxt gauges ulids
+  local plan_args=()
   maxt="$(iso $(( BASE_EPOCH - w*7*86400 )))"
   gauges="$(awk -v s="${RANDOM}${w}" 'BEGIN{srand(s);printf "%.3f %.3f",2.1+rand()*2.5,10.6+rand()*9.2}')"
-  rm -rf "$dir"; mkdir -p "$dir"
-  ( cd "$dir" && NUM_NAMESPACES=$NUM_NAMESPACES NUM_WORKLOADS=$NUM_WORKLOADS NUM_PODS=$NUM_PODS \
-      NUM_EXTRA_METRICS=$NUM_EXTRA_METRICS NUM_POD_METRICS=$NUM_POD_METRICS NUM_CLUSTER_METRICS=$NUM_CLUSTER_METRICS \
-      NUM_NODES=$NUM_NODES NUM_NODE_METRICS=$NUM_NODE_METRICS \
-      MIN_GAUGE="${gauges% *}" MAX_GAUGE="${gauges#* }" \
-      "$TB" block plan -p "$PROFILE" --labels "cluster=\"$cluster\"" --labels "aggregation=\"1d\"" --max-time "$maxt" \
-      | "$TB" block gen --output.dir "$dir" --workers "$WORKERS" ) > "$WORK/log/$cluster-w$w.gen.log" 2>&1
-  rm -rf "$dir/chunks_head"
+  rm -rf "$dir" && mkdir -p "$dir" || return 1
+  (
+    cd "$dir" || exit 1
+    export NUM_NAMESPACES NUM_WORKLOADS NUM_PODS NUM_EXTRA_METRICS NUM_POD_METRICS NUM_CLUSTER_METRICS NUM_NODES NUM_NODE_METRICS
+    export MIN_GAUGE="${gauges% *}" MAX_GAUGE="${gauges#* }"
+    plan_args=(-p "$PROFILE" --labels "cluster=\"$cluster\"" --labels 'aggregation="1d"' --max-time "$maxt")
+    if [[ "$GEN_DIRECT" == 1 ]]; then
+      "$TB" block gen "${plan_args[@]}" --output.dir "$dir" --workers "$WORKERS"
+    else
+      "$TB" block plan "${plan_args[@]}" | "$TB" block gen --output.dir "$dir" --workers "$WORKERS"
+    fi
+  ) > "$WORK/log/$cluster-w$w.gen.log" 2>&1 || return 1
+  rm -rf "$dir/chunks_head" || return 1
   [[ "$(complete_blocks_in "$dir")" -eq "$BLOCKS_PER_WEEK" ]] || { echo "ABORT: $cluster week $w produced $(complete_blocks_in "$dir") complete blocks, expected $BLOCKS_PER_WEEK (see $WORK/log/$cluster-w$w.gen.log)." >&2; return 1; }
-  ulids_in "$dir" > "$WORK/state/$cluster.w$w.ulids"
+  ulids="$WORK/state/$cluster.w$w.ulids"
+  ulids_in "$dir" > "$ulids.tmp" && mv "$ulids.tmp" "$ulids"
 }
 
 # NOTE: bash ignores `set -e` inside the left side of `||`/`&&`, inside `if` and
@@ -304,7 +342,7 @@ publish_cw() { # $1=cluster $2=week $3=dir $4=attempt label; runs in the backgro
   [[ "$SKIP_UPLOAD" == "1" ]] && action="local-keep"
   if { echo "== $attempt $action attempt at $(date -u +%Y-%m-%dT%H:%M:%SZ) =="; publish_body "$1" "$2" "$3"; } >> "$upload_log" 2>&1; then :; else
     touch "$WORK/state/$1.w$2.failed"; echo "FAILED (see $upload_log)" >> "$upload_log"
-    log "$action of $1 week $2 FAILED ($(tail -1 "$upload_log" | cut -c1-120)); the run continues and will retry at the end" >&2
+    log "$action of $1 week $2 FAILED ($(tail -1 "$upload_log" | cut -c1-120)); saved for retry" >&2
   fi
 }
 
@@ -322,14 +360,92 @@ inflight() {
 count_state() { find "$WORK/state" -maxdepth 1 -name "*.$1" | wc -l | tr -d ' '; }   # $1 = done | failed | ulids
 wait_for_slot() { while [[ "$(inflight)" -ge "$MAX_INFLIGHT" ]]; do sleep 5; done; }
 
+generate_and_queue() { # $1=ordinal $2=cluster $3=week
+  local t0=$SECONDS
+  if ! generate_cw "$2" "$3" "$WORK/tmp/$2-w$3"; then
+    echo "== generation of $2 week $3 failed (see $WORK/log/$2-w$3.gen.log) ==" >&2
+    return 1
+  fi
+  log "[$1/$TOTAL_CW] $2 week $3 generated in $(( SECONDS-t0 ))s; queued for upload"
+}
+
+parallel_generate_and_publish() {
+  local cluster w task ordinal=0 total=0 next=0 ready_head=0 ready_end=0
+  local generating=0 uploading=0 failed=0 failed_uploads=0 paused=0
+  local clusters=() weeks=() ordinals=() ready=() generation_pid=() upload_pid=()
+  for cluster in $CLUSTERS; do
+    for (( w = 0; w < WEEKS; w++ )); do
+      ordinal=$((ordinal+1))
+      [[ -f "$WORK/state/$cluster.w$w.done" || -f "$WORK/state/$cluster.w$w.ulids" ]] && continue
+      clusters[total]=$cluster; weeks[total]=$w; ordinals[total]=$ordinal
+      total=$((total+1))
+    done
+  done
+
+  if (( MAX_FAILED_UPLOADS > 0 )); then
+    failed_uploads=$(count_state failed)
+    if (( failed_uploads >= MAX_FAILED_UPLOADS )); then return 2; fi
+  fi
+
+  # Reap Bash child jobs without wait -n (unavailable on macOS Bash 3.2).
+  # Limit generated-but-unpublished data as well as the two worker pools.
+  while (( (next < total && !failed && !paused) || generating || uploading || ready_head < ready_end )); do
+    for task in "${!upload_pid[@]}"; do
+      kill -0 "${upload_pid[task]}" 2>/dev/null && continue
+      wait "${upload_pid[task]}" || failed=1
+      if (( MAX_FAILED_UPLOADS > 0 )) && [[ -f "$WORK/state/${clusters[task]}.w${weeks[task]}.failed" ]]; then
+        failed_uploads=$((failed_uploads+1))
+        if (( failed_uploads >= MAX_FAILED_UPLOADS )); then paused=1; fi
+      fi
+      unset 'upload_pid[task]'
+      uploading=$((uploading-1))
+    done
+    for task in "${!generation_pid[@]}"; do
+      kill -0 "${generation_pid[task]}" 2>/dev/null && continue
+      if wait "${generation_pid[task]}"; then
+        ready[ready_end]=$task
+        ready_end=$((ready_end+1))
+      else
+        failed=1
+      fi
+      unset 'generation_pid[task]'
+      generating=$((generating-1))
+    done
+    while (( uploading < MAX_INFLIGHT && ready_head < ready_end )); do
+      task=${ready[ready_head]}; cluster=${clusters[task]}; w=${weeks[task]}
+      publish_cw "$cluster" "$w" "$WORK/tmp/$cluster-w$w" &
+      upload_pid[task]=$!
+      ready_head=$((ready_head+1)); uploading=$((uploading+1))
+    done
+    while (( !failed && !paused && next < total && generating < GEN_PARALLEL &&
+             generating + uploading + ready_end - ready_head < GEN_PARALLEL + MAX_INFLIGHT )); do
+      generate_and_queue "${ordinals[next]}" "${clusters[next]}" "${weeks[next]}" &
+      generation_pid[next]=$!
+      next=$((next+1)); generating=$((generating+1))
+    done
+    if (( generating || uploading )); then sleep 1; fi
+  done
+  if (( failed )); then
+    echo "== worker failed; re-run the same command to resume ==" >&2
+    return 1
+  fi
+  if (( paused )); then return 2; fi
+}
+
 # bash 3.2 has no BASHPID, so a background subshell cannot name itself to
 # `pkill -P` -- under `set -u` such a trap dies on the unbound variable and the
 # aws processes outlive the run, still writing to S3 while the next run resumes.
 # Walk the tree from the top-level shell instead, where $$ is correct, deepest
 # first so each aws is signalled before the shell that is waiting on it.
 kill_descendants() { # $1=pid
-  local child
-  for child in $(pgrep -P "$1" 2>/dev/null); do
+  local child children=""
+  if command -v pgrep >/dev/null; then
+    children="$(pgrep -P "$1" 2>/dev/null || true)"
+  elif [[ -r "/proc/$1/task/$1/children" ]]; then
+    # Minimal Linux containers may lack pgrep. procfs can omit the final newline.
+    IFS= read -r children < "/proc/$1/task/$1/children" || true
+  fi
+  for child in $children; do
     kill_descendants "$child"
     kill -TERM "$child" 2>/dev/null || true
   done
@@ -389,6 +505,10 @@ retry_failed_uploads() {
   done
 }
 
+trap 'trap - INT TERM; echo; log "interrupted: stopping workers (re-run the same command to resume)"; kill_descendants $$; wait; exit 130' INT TERM
+
+# Clear stale failures before launching resume uploads, so new failures survive.
+find "$WORK/state" -maxdepth 1 -name '*.failed' -delete
 # resume: a tmp dir without a .ulids file is an interrupted generation; nothing of it is in S3
 for d in "$WORK"/tmp/*/; do
   [[ -d "$d" ]] || continue
@@ -436,30 +556,51 @@ for f in "$WORK"/state/*.ulids; do
     rm -f "$f"; rm -rf "$dir"
   fi
 done
-find "$WORK/state" -maxdepth 1 -name '*.failed' -delete
+
+generate_serially() {
+  local i=0 cluster w dir t0 action="uploading"
+  [[ "$SKIP_UPLOAD" == "1" ]] && action="keeping local"
+  for cluster in $CLUSTERS; do
+    for (( w = 0; w < WEEKS; w++ )); do
+      i=$((i+1))
+      [[ -f "$WORK/state/$cluster.w$w.done" ]] && continue
+      [[ -f "$WORK/state/$cluster.w$w.ulids" ]] && continue   # being re-uploaded by the resume step
+      wait_for_slot
+      dir="$WORK/tmp/$cluster-w$w"; t0=$(date +%s)
+      if ! generate_cw "$cluster" "$w" "$dir"; then
+        echo "== generation of $cluster week $w failed; waiting for in-flight uploads, then stopping. Re-run the same command to resume. ==" >&2
+        wait; exit 1
+      fi
+      publish_cw "$cluster" "$w" "$dir" &
+      log "[$i/$TOTAL_CW] $cluster week $w generated in $(( $(date +%s)-t0 ))s; $action (in flight: $(inflight)); done so far: $(count_state "done")"
+    done
+  done
+}
 
 # ---- main loop ---------------------------------------------------------------
-trap 'trap - INT TERM; echo; log "interrupted: stopping uploads (re-run the same command to resume)"; kill_descendants $$; wait; exit 130' INT TERM
-START=$(date +%s); i=0
-for cluster in $CLUSTERS; do
-  for (( w = 0; w < WEEKS; w++ )); do
-    i=$((i+1))
-    [[ -f "$WORK/state/$cluster.w$w.done" ]] && continue
-    [[ -f "$WORK/state/$cluster.w$w.ulids" ]] && continue   # being re-uploaded by the resume step
-    wait_for_slot
-    dir="$WORK/tmp/$cluster-w$w"; t0=$(date +%s)
-    if ! generate_cw "$cluster" "$w" "$dir"; then
-      echo "== generation of $cluster week $w failed; waiting for in-flight uploads, then stopping. Re-run the same command to resume. ==" >&2
-      wait; exit 1
-    fi
-    publish_cw "$cluster" "$w" "$dir" &
-    if [[ "$SKIP_UPLOAD" == "1" ]]; then
-      log "[$i/$TOTAL_CW] $cluster week $w generated in $(( $(date +%s)-t0 ))s; keeping local (in flight: $(inflight)); done so far: $(count_state "done")"
-    else
-      log "[$i/$TOTAL_CW] $cluster week $w generated in $(( $(date +%s)-t0 ))s; uploading (in flight: $(inflight)); done so far: $(count_state "done")"
-    fi
+START=$(date +%s)
+if (( GEN_PARALLEL == 1 && MAX_FAILED_UPLOADS == 0 )); then
+  generate_serially
+else
+  wait  # finish the bounded resume uploads before opening the parallel queues
+  while :; do
+    rc=0
+    parallel_generate_and_publish || rc=$?
+    case "$rc" in
+      0) break ;;
+      2)
+        log "pausing generation to retry $(count_state failed) failed cluster-week uploads"
+        retry_failed_uploads
+        if [[ "$(count_state failed)" -gt 0 ]]; then
+          echo "== upload retries exhausted; checkpoint retained. Fix S3 access and resume the same run. ==" >&2
+          exit 1
+        fi
+        log "upload backlog cleared; resuming generation"
+        ;;
+      *) exit "$rc" ;;
+    esac
   done
-done
+fi
 wait
 if [[ "$SKIP_UPLOAD" != "1" ]]; then
   retry_failed_uploads
