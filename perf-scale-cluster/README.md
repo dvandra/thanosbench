@@ -9,6 +9,8 @@
   transfer instead.
 - [ObjectBucketClaim manifest](thanos-ceph-obc.yaml): the storage claim used
   to provision the Ceph bucket. A new claim generates a new bucket name.
+- [Thanos object-store example](cluster-transfer-full/thanos-ceph-object-store.example.yaml):
+  the Ceph endpoint, bucket, prefix, and CA path with credential placeholders.
 
 The checked-in files contain object paths and Kubernetes Secret names, but no
 credential values or private backups. The transfer Jobs read credentials from

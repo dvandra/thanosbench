@@ -85,6 +85,9 @@ to AWS.
 Fresh private read-only backups of the MCO, Thanos Secret, Ceph OBC/Secret,
 and service CA ConfigMap are under
 `perf-scale-cluster/backups/20261106T062253Z-before-thanos-switch/`.
+The backup and transfer log paths in this record belong to the original run;
+they are Git-ignored and are not included in this repository. Create fresh
+backups before another object-store switch.
 
 ## User-executed sequence and verification gates
 
@@ -97,6 +100,13 @@ below describe the completed transfer; running them again creates new Jobs
 against the same source and destination. Applying the OBC manifest again in
 another cluster generates a different bucket name; update each Job's Ceph
 bucket setting before using it there.
+
+```sh
+oc apply -f perf-scale-cluster/thanos-ceph-obc.yaml
+oc -n open-cluster-management-observability get obc thanos-ceph -o wide
+```
+
+Wait for `PHASE=Bound` before preparing the Secrets or transfer Jobs.
 
 1. Create the selection ConfigMap from the checked-in path lists:
 
@@ -170,6 +180,68 @@ bucket setting before using it there.
    configuration change. Point Thanos to the Ceph bucket and this shared
    prefix, then compare Perses queries with the AWS baseline. Keep the AWS
    configuration backup for rollback.
+
+## Prepare the Ceph Thanos object-store Secrets
+
+The [example object-store configuration](thanos-ceph-object-store.example.yaml)
+matches the configuration used for this transfer but contains credential
+placeholders. The `prefix` is a top-level Thanos setting; the Kubernetes
+namespace and ObjectBucketClaim name do not belong in the S3 object path.
+The AWS source Jobs use `us-west-2`; the Ceph RGW object-store configuration
+uses `us-east-1`.
+The current cluster already has both Secrets. For a fresh setup, run the
+following from the repository root after the OBC is `Bound`. The private
+files stay under the Git-ignored `work/` directory; these commands do not
+print credential values.
+
+```sh
+NS=open-cluster-management-observability
+WORK_DIR=perf-scale-cluster/work
+umask 077
+mkdir -p "$WORK_DIR/obc"
+oc -n "$NS" extract secret/thanos-ceph --to="$WORK_DIR/obc" --confirm
+oc -n "$NS" get configmap openshift-service-ca.crt \
+  -o jsonpath='{.data.service-ca\.crt}' > "$WORK_DIR/service-ca.crt"
+test -s "$WORK_DIR/service-ca.crt"
+```
+
+Render a private copy of the example. Python's JSON string quoting is valid
+YAML and keeps the credential values out of the shell command history:
+
+```sh
+python3 - "$WORK_DIR" <<'PY'
+from pathlib import Path
+import json
+import sys
+
+work = Path(sys.argv[1])
+source = Path("perf-scale-cluster/cluster-transfer-full/thanos-ceph-object-store.example.yaml")
+config = source.read_text()
+for token, filename in (
+    ("<ACCESS_KEY_FROM_OBC_SECRET>", "AWS_ACCESS_KEY_ID"),
+    ("<SECRET_KEY_FROM_OBC_SECRET>", "AWS_SECRET_ACCESS_KEY"),
+):
+    value = (work / "obc" / filename).read_text().strip()
+    if not value:
+        raise ValueError(f"Empty credential file: {filename}")
+    config = config.replace(token, json.dumps(value))
+destination = work / "thanos-ceph-object-store.yaml"
+destination.write_text(config)
+print(f"Created private config: {destination}")
+PY
+
+oc -n "$NS" create secret generic thanos-ceph-rgw-ca \
+  --from-file=service-ca.crt="$WORK_DIR/service-ca.crt"
+oc -n "$NS" create secret generic thanos-object-storage-ceph \
+  --from-file=thanos.yaml="$WORK_DIR/thanos-ceph-object-store.yaml"
+```
+
+These `create` commands are for Secrets that do not already exist. Verify
+their names and data keys with
+`oc -n "$NS" describe secret thanos-ceph-rgw-ca thanos-object-storage-ceph`
+before updating the MCO. If the OBC generated a different bucket, change the
+`bucket` value in the private object-store config and in the transfer Jobs
+first.
 
 The user saved fresh private backups under
 `perf-scale-cluster/backups/20261106T112222Z-before-thanos-ceph-switch/`.
