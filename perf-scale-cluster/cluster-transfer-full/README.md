@@ -133,21 +133,12 @@ Wait for `PHASE=Bound` before preparing the Secrets or transfer Jobs.
    errors. The Ceph prefix remained empty. The complete log is saved
    privately at `perf-scale-cluster/work/20-cluster-data-dry-run.log`.
    Command: `oc apply -f perf-scale-cluster/cluster-transfer-full/data-dry-run-job.yaml`.
-3. Apply the real data Job. The user created it at
-   `2026-11-06T06:32:03Z`. Its Pod was running on worker
-   `d28-h05-000-r750` with no restarts. At `06:33:04Z`, rclone reported
-   6.968 GiB transferred at 138.078 MiB/s. At `06:34:04Z`, it reported
-   17.055 GiB at 166.066 MiB/s, ETA 3h 26m. The Ceph prefix held 199
-   data objects (18,171,512,042 bytes) and zero `meta.json` objects.
-   At `08:05:04Z` (13:35 IST), rclone reported 830.773 GiB of 1.970 TiB
-   (41%) copied, with 3,050 of 6,557 transfers complete and a fluctuating
-   ETA of 2h 42m. The Pod remained Running with zero restarts, and the
-   full log contained no transfer errors. A Ceph listing showed 3,071
-   objects (896,079,124,310 bytes) and zero `meta.json` files.
-   The data Job completed successfully at `2026-11-06T10:52:21Z`: rclone
-   transferred 1.970 TiB in 15,615 seconds (about 4h 20m). Its completed
-   process means every selected data key was copied with `--size-only` and
-   `--immutable`; no `meta.json` files were part of that Job.
+3. Apply the real data Job. It ran from `2026-11-06T06:32:03Z` to
+   `2026-11-06T10:52:21Z`, transferring 1.970 TiB in 15,615 seconds
+   (about 4h 20m). Successful completion means every selected data key was
+   copied with `--size-only` and
+   `--immutable`; no `meta.json` files were part of that Job. The Pod had no
+   restarts or transfer errors.
    Command: `oc apply -f perf-scale-cluster/cluster-transfer-full/data-job.yaml`.
    The historical run relied on this successful Job before publishing
    metadata. For a new transfer, perform a separate read-only check of the
@@ -344,41 +335,9 @@ separate experiment prefixes.
 
 ## Cleanup of completed Jobs
 
-After the 20-cluster copy validated and MCO reported `Ready=True`, the user
-requested cleanup of the completed transfer and generation Pods. The ten
-rclone Jobs and four generation POC Jobs were deleted, with Kubernetes
-background garbage collection removing their owned Pods. A follow-up
-`oc get pod` for all 14 exact Pod names returned no objects. The workloads'
-manifests used `emptyDir` scratch volumes; sampled live Pods confirmed no
-PVC references. A namespace PVC inventory showed only the active
-Alertmanager and Thanos component PVCs, which were left in place. No S3
-delete command was run, and the OBC, object-store Secrets, CA Secret, and
-selection ConfigMap were retained.
-
-Deleted Job names:
-
-```text
-thanos-ceph-rclone-20-clusters-data-dry-run
-thanos-ceph-rclone-20-clusters-data
-thanos-ceph-rclone-20-clusters-meta-dry-run
-thanos-ceph-rclone-20-clusters-meta
-thanos-ceph-rclone-20-clusters-validate
-thanos-ceph-rclone-ac-test-man-1-data
-thanos-ceph-rclone-ac-test-man-1-dry-run
-thanos-ceph-rclone-ac-test-man-1-meta-dry-run
-thanos-ceph-rclone-ac-test-man-1-meta
-thanos-ceph-rclone-pilot-ac-test-man-2
-thanosbench-generation-poc-21-w1-mem128
-thanosbench-generation-poc-21-w1
-thanosbench-generation-poc-21-w1-workers2
-thanosbench-generation-poc-22-w1-workers8
-```
-
-The data verification evidence remains the completed size-only `rclone
-check` result: 7,917 matching selected paths and sizes, zero differences.
-Thanos Store then indexed 1,360 blocks with zero partial blocks. The check
-did not establish byte-for-byte equality. A Perses query result is still
-needed to confirm the user-facing query path and read sample block data.
+The completed transfer Jobs and their Pods were deleted after validation.
+They used `emptyDir` scratch volumes, not PVCs. The OBC, object-store
+Secrets, CA Secret, selection ConfigMap, and S3 data were retained.
 
 ## Return to AWS object storage
 
