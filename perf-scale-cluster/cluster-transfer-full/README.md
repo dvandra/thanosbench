@@ -62,8 +62,8 @@ reference, not a completion estimate.
 ## Prepared cluster resources
 
 The selection ConfigMap has only object paths, no credentials. It mounts as
-`/selection` in each Job. The four prepared
-Jobs mount the existing AWS and Ceph Secrets read-only, trust the OpenShift
+`/selection` in each Job. The five Jobs mount the existing AWS and Ceph
+Secrets read-only, trust the OpenShift
 service CA for the internal RGW endpoint, and keep their rclone config in a
 memory-backed private directory. They use four transfers and a 100m CPU
 request, matching the successful single-cluster Job.
@@ -73,12 +73,15 @@ request, matching the successful single-cluster Job.
 2. [Data Job](data-job.yaml): copies data only. No `meta.json` is selected.
 3. [Metadata dry-run Job](meta-dry-run-job.yaml): reports the 1,360 block
    metadata objects that would copy.
-4. [Metadata Job](meta-job.yaml): copies `meta.json` only after all data
-   objects are verified in Ceph.
+4. [Metadata Job](meta-job.yaml): copies `meta.json` only after the data Job
+   has completed successfully.
+5. [Validation Job](validation-job.yaml): compares the selected source and
+   destination paths and sizes after metadata publication.
 
-The ConfigMap and all four Jobs passed client-side manifest parsing; each
-embedded shell script passed `sh -n`. Their names were unused at the
-read-only cluster check. The live Thanos storage Secret still points to AWS.
+The ConfigMap and initial four transfer Jobs passed client-side manifest
+parsing; each embedded shell script passed `sh -n`. Their names were unused
+at the read-only cluster check. The live Thanos storage Secret still points
+to AWS.
 Fresh private read-only backups of the MCO, Thanos Secret, Ceph OBC/Secret,
 and service CA ConfigMap are under
 `perf-scale-cluster/backups/20261106T062253Z-before-thanos-switch/`.
@@ -136,6 +139,10 @@ bucket setting before using it there.
    process means every selected data key was copied with `--size-only` and
    `--immutable`; no `meta.json` files were part of that Job.
    Command: `oc apply -f perf-scale-cluster/cluster-transfer-full/data-job.yaml`.
+   The historical run relied on this successful Job before publishing
+   metadata. For a new transfer, perform a separate read-only check of the
+   selected data paths and sizes before step 5; the final check below ran
+   after metadata publication.
 4. Apply the metadata dry-run Job. It completed successfully at
    `2026-11-06T11:07:16Z`, planned exactly 1,360 `meta.json` files
    (2.365 MiB), and took 19 seconds without changing Ceph.
@@ -146,12 +153,16 @@ bucket setting before using it there.
    loss while waiting and reading logs, but the Job Pod itself succeeded with
    zero restarts. Run the final read-only [validation Job](validation-job.yaml)
    before changing Thanos. It compares the exact 7,917 selected source keys
-   with Ceph by relative path and size. It uses `--one-way`, so it does not
-   delete or alter either object store. The user ran it successfully: at
+   with Ceph by relative path and size. `rclone check` does not delete or
+   alter either object store. Its `--one-way` flag ignores destination-only
+   objects; this check does not establish that the Ceph prefix has no extras.
+   The user ran it successfully: at
    `2026-11-06T11:14:33Z`, rclone reported `0 differences found` and
    `7,917 matching files`. The Job used `--size-only`, so this established
    matching selected paths and object sizes; it did not compare content
-   hashes. This completed the planned transfer validation gate.
+   hashes. A stronger content check would use `rclone check --download` on
+   selected objects or the full copy; it was not run in this transfer. This
+   completed the planned path-and-size validation gate.
    Commands: `oc apply -f perf-scale-cluster/cluster-transfer-full/meta-job.yaml`
    and, after it completes,
    `oc apply -f perf-scale-cluster/cluster-transfer-full/validation-job.yaml`.
