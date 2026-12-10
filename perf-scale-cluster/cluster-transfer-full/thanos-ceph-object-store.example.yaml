@@ -1,0 +1,15 @@
+# Example contents for the thanos.yaml key of Secret/thanos-object-storage-ceph.
+# Replace both credential placeholders in a private, Git-ignored copy.
+type: s3
+config:
+  bucket: thanos-ceph-97e777ff-c845-4595-9eea-71fc4f10ad62
+  endpoint: rook-ceph-rgw-ocs-storagecluster-cephobjectstore.openshift-storage.svc:443
+  access_key: <ACCESS_KEY_FROM_OBC_SECRET>
+  secret_key: <SECRET_KEY_FROM_OBC_SECRET>
+  region: us-east-1
+  signature_version2: false
+  insecure: false
+  http_config:
+    tls_config:
+      ca_file: /etc/thanos-ceph-rgw-ca/service-ca.crt
+prefix: thanos/ac-test-man-1-to-20

@@ -1,0 +1,114 @@
+{
+  "source_bucket": "oia-rs",
+  "source_prefix": "perf-test-shared-data/category-1/",
+  "destination_bucket": "thanos-ceph-97e777ff-c845-4595-9eea-71fc4f10ad62",
+  "destination_prefix": "thanos/ac-test-man-1-to-20/",
+  "clusters": {
+    "ac-test-man-1": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74069900805
+    },
+    "ac-test-man-2": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74278286388
+    },
+    "ac-test-man-3": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74385833380
+    },
+    "ac-test-man-4": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74148779018
+    },
+    "ac-test-man-5": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74163162712
+    },
+    "ac-test-man-6": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74492205538
+    },
+    "ac-test-man-7": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74190648377
+    },
+    "ac-test-man-8": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74351244397
+    },
+    "ac-test-man-9": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74124302475
+    },
+    "ac-test-man-10": {
+      "blocks": 68,
+      "objects": 335,
+      "bytes": 74301944883
+    },
+    "ac-test-man-11": {
+      "blocks": 68,
+      "objects": 458,
+      "bytes": 142920906532
+    },
+    "ac-test-man-12": {
+      "blocks": 68,
+      "objects": 452,
+      "bytes": 141781558617
+    },
+    "ac-test-man-13": {
+      "blocks": 68,
+      "objects": 459,
+      "bytes": 142896583181
+    },
+    "ac-test-man-14": {
+      "blocks": 68,
+      "objects": 456,
+      "bytes": 141946444827
+    },
+    "ac-test-man-15": {
+      "blocks": 68,
+      "objects": 459,
+      "bytes": 142430963750
+    },
+    "ac-test-man-16": {
+      "blocks": 68,
+      "objects": 459,
+      "bytes": 142533280986
+    },
+    "ac-test-man-17": {
+      "blocks": 68,
+      "objects": 460,
+      "bytes": 142605781652
+    },
+    "ac-test-man-18": {
+      "blocks": 68,
+      "objects": 456,
+      "bytes": 142040457617
+    },
+    "ac-test-man-19": {
+      "blocks": 68,
+      "objects": 453,
+      "bytes": 142209630389
+    },
+    "ac-test-man-20": {
+      "blocks": 68,
+      "objects": 455,
+      "bytes": 142149317027
+    }
+  },
+  "data_objects": 6557,
+  "metadata_objects": 1360,
+  "data_bytes": 2166018752352,
+  "metadata_bytes": 2480199,
+  "total_objects": 7917,
+  "total_bytes": 2166021232551
+}
